@@ -38,6 +38,15 @@ namespace RaidPad
         public Controller controller;
         public Gamepad gamepad;
         public bool connected = false;
+        private int controllerRescanCounter = 0;
+
+        // Native PS pad fallback, used when no XInput slot is occupied.
+        private RaidPadHidController hid;
+        private bool usingHid = false;
+
+        // Out-of-raid mouse driver.
+        private RaidPadMenuCursor menuCursor = new RaidPadMenuCursor();
+        private bool menuCursorWasActive = false;
         public float maxValue = short.MaxValue;
 
         // Inputs
@@ -274,10 +283,10 @@ namespace RaidPad
         private MethodInfo CanExecute;
         private MethodInfo RunNetworkTransaction;
         private MethodInfo CalculateRotatedSize;
-        private MethodInfo DraggedItemViewMethod_2;
+        private MethodInfo DraggedItemViewMethodRotateItem;
 
-        private MethodInfo ItemUIContextMethod_1;
-        private object[] ItemUIContextMethod_1InvokeParameters = new object[2] { typeof(Item), EBoundItem.Item4 };
+        private MethodInfo ItemUIContextBindItem;
+        private object[] ItemUIContextInvokeParameters = new object[2] { typeof(Item), EBoundItem.Item4 };
 
         private MethodInfo ShowContextMenu;
         private object[] ShowContextMenuInvokeParameters = new object[1] { Vector2.zero };
@@ -300,8 +309,36 @@ namespace RaidPad
         public static Dictionary<string, Sprite> LoadedSprites = new Dictionary<string, Sprite>();
         public static Dictionary<string, AudioClip> LoadedAudioClips = new Dictionary<string, AudioClip>();
 
+        private Texture2D _cursorWhiteTex;
+        private Texture2D _cursorBlackTex;
+
+        private void DrawCursorBar(float cx, float cy, float w, float h, Texture2D tex)
+        {
+            GUI.DrawTexture(new Rect(cx - (w / 2f), cy - (h / 2f), w, h), tex);
+        }
+
         public void OnGUI()
         {
+            if (connected && !InRaid && RaidPadPlugin.MenuCursorEnabled.Value && RaidPadPlugin.MenuCursorCrosshair.Value)
+            {
+                if (_cursorWhiteTex == null)
+                {
+                    _cursorWhiteTex = new Texture2D(1, 1);
+                    _cursorWhiteTex.SetPixel(0, 0, Color.white);
+                    _cursorWhiteTex.Apply();
+                    _cursorBlackTex = new Texture2D(1, 1);
+                    _cursorBlackTex.SetPixel(0, 0, new Color(0f, 0f, 0f, 0.85f));
+                    _cursorBlackTex.Apply();
+                }
+                Vector3 mouse = Input.mousePosition;
+                float cx = mouse.x;
+                float cy = Screen.height - mouse.y;
+                DrawCursorBar(cx, cy, 24f, 6f, _cursorBlackTex);
+                DrawCursorBar(cx, cy, 6f, 24f, _cursorBlackTex);
+                DrawCursorBar(cx, cy, 20f, 2f, _cursorWhiteTex);
+                DrawCursorBar(cx, cy, 2f, 20f, _cursorWhiteTex);
+            }
+            // The 0.4.0 debug HUD below this point was already dead (unconditional return).
             return;
             GUILayout.BeginArea(new Rect(20, 10, 1280, 720));
 
@@ -562,30 +599,34 @@ namespace RaidPad
         private void Awake()
         {
             AimAssistLayerMask = LayerMask.GetMask("Player");
-            HighLayerMask = LayerMask.GetMask("Terrain", "HighPolyCollider");
+            // TransparentCollider matches EFT's own BallisticsCalculatorConstants.STATIC_HITTABLE_LAYERS:
+            // a bullet stops at glass, so aim assist must not see a target through a window either.
+            HighLayerMask = LayerMask.GetMask("Terrain", "HighPolyCollider", "TransparentCollider");
         }
         public void Start()
         {
-            ItemUIContextMethod_1 = typeof(ItemUiContext).GetMethod("method_1", BindingFlags.Instance | BindingFlags.Public);
+            // 4.1.x de-obfuscated this to BindItem(Item, EBoundItem). method_1 still exists but is
+            // now an unrelated 7-parameter message-window helper, so invoking it with 2 args threw.
+            ItemUIContextBindItem = typeof(ItemUiContext).GetMethod("BindItem", BindingFlags.Instance | BindingFlags.Public);
             TranslateInput = typeof(InputTree).GetMethod("TranslateInput", BindingFlags.Instance | BindingFlags.Public);
             ButtonPress = typeof(Button).GetMethod("Press", BindingFlags.Instance | BindingFlags.NonPublic);
             ExecuteMiddleClick = typeof(ItemView).GetMethod("ExecuteMiddleClick", BindingFlags.Instance | BindingFlags.Public);
             QuickFindAppropriatePlace = typeof(ItemUiContext).GetMethod("QuickFindAppropriatePlace", BindingFlags.Instance | BindingFlags.Public);
-            CanExecute = typeof(TraderControllerClass).GetMethod("CanExecute", BindingFlags.Instance | BindingFlags.Public);
-            RunNetworkTransaction = typeof(TraderControllerClass).GetMethod("RunNetworkTransaction", BindingFlags.Instance | BindingFlags.Public);
+            CanExecute = typeof(ItemController).GetMethod("CanExecute", BindingFlags.Instance | BindingFlags.Public, null, new Type[] { typeof(IOperationResult) }, null);
+            RunNetworkTransaction = typeof(ItemController).GetMethod("RunNetworkTransaction", BindingFlags.Instance | BindingFlags.Public);
             ShowContextMenu = typeof(ItemView).GetMethod("ShowContextMenu", BindingFlags.Instance | BindingFlags.Public);
             CalculateRotatedSize = typeof(Item).GetMethod("CalculateRotatedSize", BindingFlags.Instance | BindingFlags.Public);
-            DraggedItemViewMethod_2 = typeof(DraggedItemView).GetMethod("method_2", BindingFlags.Instance | BindingFlags.Public);
+            DraggedItemViewMethodRotateItem = typeof(DraggedItemView).GetMethod("RotateItem", BindingFlags.Instance | BindingFlags.Public);
 
             onRaidPadButtonState += ControllerButtonStateMethod;
 
-            if (!File.Exists((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/Default.json")))
+            if (!File.Exists((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/Default.json")))
             {
                 DefaultJSON();
             }
-            if (File.Exists((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/Default.json")))
+            if (File.Exists((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/Default.json")))
             {
-                controllerPresetJsonClass = ReadFromJsonFile<ControllerPresetJsonClass>((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/Default.json"));
+                controllerPresetJsonClass = ReadFromJsonFile<ControllerPresetJsonClass>((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/Default.json"));
             }
 
             AimAnimationCurve.keys = AimKeys;
@@ -597,13 +638,55 @@ namespace RaidPad
         }
         public void Update()
         {
-            if (!connected) return;
+            if (!connected)
+            {
+                // Re-scan roughly once a second so a pad plugged in mid-session is picked up.
+                if ((++controllerRescanCounter & 0x3F) == 0) ResolveController();
+                if (!connected) return;
+            }
 
             InRaid = Player != null;
 
-            if (!InRaid) return;
+            try
+            {
+                if (usingHid)
+                {
+                    if (!hid.Alive)
+                    {
+                        connected = false;
+                        return;
+                    }
+                    gamepad = hid.GetGamepad();
+                }
+                else
+                {
+                    gamepad = controller.GetState().Gamepad;
+                }
+            }
+            catch
+            {
+                connected = false;
+                return;
+            }
 
-            gamepad = controller.GetState().Gamepad;
+            // Out of raid the menus are plain mouse UI, so drive the real cursor instead of
+            // synthesising EFT input commands.
+            if (!InRaid)
+            {
+                if (RaidPadPlugin.MenuCursorEnabled.Value)
+                {
+                    menuCursor.OnRotate = ControllerRotateMenuDragged;
+                    menuCursor.Update(gamepad, Time.unscaledDeltaTime);
+                    menuCursorWasActive = true;
+                }
+                return;
+            }
+
+            if (menuCursorWasActive)
+            {
+                menuCursor.Release();
+                menuCursorWasActive = false;
+            }
 
             if (LeftTrigger > RaidPadPlugin.LTDeadzone.Value)
             {
@@ -1240,7 +1323,7 @@ namespace RaidPad
                         if (InterfaceStickMoveTime > InterfaceStickMoveTimeDelay && (Mathf.Abs(LS.x) > RaidPadPlugin.LSDeadzone.Value || Mathf.Abs(LS.y) > RaidPadPlugin.LSDeadzone.Value))
                         {
                             InterfaceStickMoveTime = 0f;
-                            InterfaceStickMoveTimeDelay = 0.15f;
+                            InterfaceStickMoveTimeDelay = RaidPadPlugin.InterfaceStickMoveDelay.Value;
                             ControllerUIMove(new Vector2Int(LS.x > RaidPadPlugin.LSDeadzone.Value ? 1 : LS.x < -RaidPadPlugin.LSDeadzone.Value ? -1 : 0, LS.y > RaidPadPlugin.LSDeadzone.Value ? 1 : LS.y < -RaidPadPlugin.LSDeadzone.Value ? -1 : 0), false);
                         }
                         else if (!(Mathf.Abs(LS.x) > RaidPadPlugin.LSDeadzone.Value || Mathf.Abs(LS.y) > RaidPadPlugin.LSDeadzone.Value))
@@ -1255,7 +1338,7 @@ namespace RaidPad
                         if (InterfaceStickMoveTime > InterfaceStickMoveTimeDelay && (Mathf.Abs(RS.x) > RaidPadPlugin.RSDeadzone.Value || Mathf.Abs(RS.y) > RaidPadPlugin.RSDeadzone.Value))
                         {
                             InterfaceStickMoveTime = 0f;
-                            InterfaceStickMoveTimeDelay = 0.15f;
+                            InterfaceStickMoveTimeDelay = RaidPadPlugin.InterfaceStickMoveDelay.Value;
                             ControllerUIMove(new Vector2Int(RS.x > RaidPadPlugin.RSDeadzone.Value ? 1 : RS.x < -RaidPadPlugin.RSDeadzone.Value ? -1 : 0, RS.y > RaidPadPlugin.RSDeadzone.Value ? 1 : RS.y < -RaidPadPlugin.RSDeadzone.Value ? -1 : 0), false);
                         }
                         else if (!(Mathf.Abs(RS.x) > RaidPadPlugin.RSDeadzone.Value || Mathf.Abs(RS.y) > RaidPadPlugin.RSDeadzone.Value))
@@ -1378,10 +1461,11 @@ namespace RaidPad
                 AimPosition = Vector3.one;
                 AimDirection = Vector3.forward;
 
-                if (firearmController == null)
-                {
-                    firearmController = Player.HandsController as Player.FirearmController;
-                }
+                // Never cache this. EFT pools hands controllers, so a cached reference stays
+                // non-null across a weapon swap while still pointing at the previous weapon's
+                // fireport. That put the occlusion raycast's origin on the wrong muzzle, which is
+                // what let aim assist lock through walls.
+                firearmController = Player.HandsController as Player.FirearmController;
                 if (firearmController != null)
                 {
                     AimPosition = firearmController.CurrentFireport.position;
@@ -1402,7 +1486,7 @@ namespace RaidPad
                     SSAARatio = (float)currentSSAA.GetOutputHeight() / (float)currentSSAA.GetInputHeight();
 
                     HitAimAssistLocalPlayer = colliders[i].transform.gameObject.GetComponent<LocalPlayer>();
-                    if (HitAimAssistLocalPlayer != null && HitAimAssistLocalPlayer != Player)
+                    if (HitAimAssistLocalPlayer != null && HitAimAssistLocalPlayer != Player && IsAimAssistTarget(HitAimAssistLocalPlayer))
                     {
                         AimAssistScreenLocalPosition = ((((((Vector2)Camera.main.WorldToScreenPoint(HitAimAssistLocalPlayer.PlayerBones.Head.position + (HitAimAssistLocalPlayer.Velocity * 0f))  * SSAARatio) - (((((Vector2)Camera.main.WorldToScreenPoint(AimPosition + (AimDirection * Vector3.Distance(AimPosition, HitAimAssistLocalPlayer.PlayerBones.Head.position + (HitAimAssistLocalPlayer.Velocity * 0f))))  * SSAARatio) - (((Vector2)Camera.main.WorldToScreenPoint(HitAimAssistLocalPlayer.PlayerBones.Head.position + (HitAimAssistLocalPlayer.Velocity * 0f))  * SSAARatio) - (ScreenSize / 2f))) - (ScreenSize / 2f)) * 2f)) - (ScreenSize / 2f)) / ScreenSize) * ScreenSizeRatioMultiplier);
                         AimAssistBoneAngle = Mathf.Sqrt(Vector2.SqrMagnitude(AimAssistScreenLocalPosition)) / (ScreenSize.y / ScreenSize.x);
@@ -1487,29 +1571,71 @@ namespace RaidPad
         {
             if (Player != null)
             {
-                switch (RaidPadPlugin.UserIndex.Value)
+                ResolveController();
+            }
+        }
+
+        /// <summary>
+        /// Pick an input device: the pinned XInput slot if the user set one and it is live,
+        /// otherwise the first occupied XInput slot, otherwise a native DualShock/DualSense pad.
+        /// </summary>
+        private void ResolveController()
+        {
+            int index = RaidPadPlugin.UserIndex.Value;
+            if (index >= 1 && index <= 4)
+            {
+                Controller pinned = new Controller((UserIndex)(index - 1));
+                if (pinned.IsConnected)
                 {
-                    case 1:
-                        controller = new Controller(UserIndex.One);
-                        connected = controller.IsConnected;
-                        break;
-                    case 2:
-                        controller = new Controller(UserIndex.Two);
-                        connected = controller.IsConnected;
-                        break;
-                    case 3:
-                        controller = new Controller(UserIndex.Three);
-                        connected = controller.IsConnected;
-                        break;
-                    case 4:
-                        controller = new Controller(UserIndex.Four);
-                        connected = controller.IsConnected;
-                        break;
-                    default:
-                        controller = new Controller(UserIndex.One);
-                        connected = controller.IsConnected;
-                        break;
+                    controller = pinned;
+                    usingHid = false;
+                    connected = true;
+                    return;
                 }
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                Controller candidate = new Controller((UserIndex)i);
+                if (candidate.IsConnected)
+                {
+                    controller = candidate;
+                    usingHid = false;
+                    connected = true;
+                    return;
+                }
+            }
+
+            if (hid == null) hid = new RaidPadHidController();
+            if (hid.EnsureOpen())
+            {
+                usingHid = true;
+                connected = true;
+            }
+            else
+            {
+                usingHid = false;
+                connected = false;
+            }
+        }
+
+        /// <summary>Aim assist skips the dead and, optionally, your own group.</summary>
+        private bool IsAimAssistTarget(LocalPlayer target)
+        {
+            try
+            {
+                if (target.HealthController != null && !target.HealthController.IsAlive) return false;
+                if (RaidPadPlugin.ExcludeTeammates.Value && Player != null)
+                {
+                    string groupId = target.GroupId;
+                    // Solo raids leave GroupId empty on everyone, so an empty id must never match.
+                    if (!string.IsNullOrEmpty(groupId) && groupId == Player.GroupId) return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return true;
             }
         }
 
@@ -1520,29 +1646,7 @@ namespace RaidPad
             eventSystem = FindObjectOfType<EventSystem>();
             pointerEventData = new PointerEventData(eventSystem);
             pointerEventData.button = PointerEventData.InputButton.Left;
-            switch (RaidPadPlugin.UserIndex.Value)
-            {
-                case 1:
-                    controller = new Controller(UserIndex.One);
-                    connected = controller.IsConnected;
-                    break;
-                case 2:
-                    controller = new Controller(UserIndex.Two);
-                    connected = controller.IsConnected;
-                    break;
-                case 3:
-                    controller = new Controller(UserIndex.Three);
-                    connected = controller.IsConnected;
-                    break;
-                case 4:
-                    controller = new Controller(UserIndex.Four);
-                    connected = controller.IsConnected;
-                    break;
-                default:
-                    controller = new Controller(UserIndex.One);
-                    connected = controller.IsConnected;
-                    break;
-            }
+            ResolveController();
 
             if (player != null)
             {
@@ -1748,7 +1852,7 @@ namespace RaidPad
             controllerPresetJsonClass.RaidPadButtonBinds = RaidPadButtonBinds;
             controllerPresetJsonClass.RaidPadSets = RaidPadSets;
 
-            WriteToJsonFile<ControllerPresetJsonClass>((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/Default.json"), controllerPresetJsonClass, false);
+            WriteToJsonFile<ControllerPresetJsonClass>((AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/Default.json"), controllerPresetJsonClass, false);
         }
         public void UpdateInterfaceBinds(bool Enabled)
         {
@@ -2134,7 +2238,14 @@ namespace RaidPad
             if (Commands.Count != 0 && inputTree != null)
             {
                 TranslateInputInvokeParameters[0] = Commands;
-                TranslateInput.Invoke(inputTree, TranslateInputInvokeParameters);
+                try
+                {
+                    TranslateInput.Invoke(inputTree, TranslateInputInvokeParameters);
+                }
+                catch (Exception ex)
+                {
+                    RaidPadPlugin.Log.LogError($"RaidPad: command dispatch failed for [{string.Join(",", Commands)}]: {ex}");
+                }
             }
         }
         public void ToggleSet(string RaidPadSet)
@@ -4586,11 +4697,11 @@ namespace RaidPad
                     }
                 }
                 if (!onPointerEnterItemView.IsSearched && ExecuteMiddleClick != null && (bool)ExecuteMiddleClick.Invoke(onPointerEnterItemView, null)) return;
-                if (ItemUiContext == null || !onPointerEnterItemView.IsSearched) return;
-                TraderControllerClass ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<TraderControllerClass>();
+                if (!ItemUiContext || !onPointerEnterItemView.IsSearched) return;
+                ItemController itemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<ItemController>();
                 if (ExecuteInteraction != null && IsInteractionAvailable != null)
                 {
-                    if (onPointerEnterItemView.Item is FoodDrinkItemClass || onPointerEnterItemView.Item is MedsItemClass)
+                    if (onPointerEnterItemView.Item is FoodDrink || onPointerEnterItemView.Item is Meds)
                     {
                         ExecuteInteractionInvokeParameters[0] = EItemInfoButton.Use;
                         if (!(bool)ExecuteInteraction.Invoke(NewContextInteractionsObject, ExecuteInteractionInvokeParameters))
@@ -4620,11 +4731,11 @@ namespace RaidPad
                     }
                     else
                     {
-                        bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
-                        bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
+                        bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
+                        bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
                         if (IsBeingLoadedMagazine || IsBeingUnloadedMagazine)
                         {
-                            ItemController.StopProcesses();
+                            itemController.StopProcesses();
                             return;
                         }
                     }
@@ -4645,7 +4756,7 @@ namespace RaidPad
                 pointerEventData.position = globalPosition;
                 ItemUiContext ItemUiContext = ItemUiContext.Instance;
                 if (ItemUiContext == null || !onPointerEnterItemView.IsSearched) return;
-                TraderControllerClass ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<TraderControllerClass>();
+                ItemController ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<ItemController>();
                 SimpleTooltip tooltip = ItemUiContext.Tooltip;
                 object ItemContext = Traverse.Create(onPointerEnterItemView).Property("ItemContext").GetValue<object>();
                 if (ItemContext != null)
@@ -4665,7 +4776,7 @@ namespace RaidPad
                             bool ItemsDestroyRequired = Traverse.Create(Value).Property("ItemsDestroyRequired").GetValue<bool>();
                             if (ItemsDestroyRequired)
                             {
-                                NotificationManagerClass.DisplayWarningNotification("DiscardLimit", ENotificationDurationType.Default);
+                                NotificationManager.DisplayWarningNotification("DiscardLimit", ENotificationDurationType.Default);
                                 return;
                             }
                             string itemSound = onPointerEnterItemView.Item.ItemSound;
@@ -4726,11 +4837,11 @@ namespace RaidPad
             }
             if (!Dragging && pointerEventData != null && onPointerEnterItemView != null && onPointerEnterItemView.gameObject.activeSelf)
             {
-                TraderControllerClass ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<TraderControllerClass>();
+                ItemController ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<ItemController>();
                 if (ItemController != null)
                 {
-                    bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
-                    bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
+                    bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
+                    bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
                     if (IsBeingLoadedMagazine || IsBeingUnloadedMagazine)
                     {
                         ItemController.StopProcesses();
@@ -4817,10 +4928,31 @@ namespace RaidPad
                     if (ItemContext != null)
                     {
                         ItemRotation ItemRotation = Traverse.Create(ItemContext).Field("ItemRotation").GetValue<ItemRotation>();
-                        DraggedItemViewMethod_2.Invoke(DraggedItemView, new object[1] { (ItemRotation == ItemRotation.Horizontal ? ItemRotation.Vertical : ItemRotation.Horizontal) });
+                        DraggedItemViewMethodRotateItem.Invoke(DraggedItemView, new object[1] { (ItemRotation == ItemRotation.Horizontal ? ItemRotation.Vertical : ItemRotation.Horizontal) });
                         ControllerOnDrag();
                     }
                 }
+            }
+        }
+        /// <summary>
+        /// Rotate whatever the menu cursor is dragging. Out of raid there is no tracked
+        /// DraggedItemView, so find the live one instead.
+        /// </summary>
+        private void ControllerRotateMenuDragged()
+        {
+            try
+            {
+                DraggedItemView draggedItemView = FindObjectOfType<DraggedItemView>();
+                if (draggedItemView == null || !draggedItemView.gameObject.activeInHierarchy) return;
+
+                object ItemContext = Traverse.Create(draggedItemView).Property("ItemContext").GetValue<object>();
+                if (ItemContext == null) return;
+
+                ItemRotation ItemRotation = Traverse.Create(ItemContext).Field("ItemRotation").GetValue<ItemRotation>();
+                DraggedItemViewMethodRotateItem.Invoke(draggedItemView, new object[1] { (ItemRotation == ItemRotation.Horizontal ? ItemRotation.Vertical : ItemRotation.Horizontal) });
+            }
+            catch
+            {
             }
         }
         private void ControllerSplitDragged()
@@ -4894,12 +5026,12 @@ namespace RaidPad
             if (pointerEventData != null && onPointerEnterItemView != null && onPointerEnterItemView.gameObject.activeSelf)
             {
                 pointerEventData.position = globalPosition;
-                ItemUiContext ItemUiContext = ItemUiContext.Instance;
-                if (ItemUiContext != null && onPointerEnterItemView.Item != null && ItemUIContextMethod_1 != null)
+                ItemUiContext itemUiContext = ItemUiContext.Instance;
+                if (itemUiContext && onPointerEnterItemView.Item != null && ItemUIContextBindItem != null)
                 {
-                    ItemUIContextMethod_1InvokeParameters[0] = onPointerEnterItemView.Item;
-                    ItemUIContextMethod_1InvokeParameters[1] = bindIndex;
-                    ItemUIContextMethod_1.Invoke(ItemUiContext, ItemUIContextMethod_1InvokeParameters);
+                    ItemUIContextInvokeParameters[0] = onPointerEnterItemView.Item;
+                    ItemUIContextInvokeParameters[1] = bindIndex;
+                    ItemUIContextBindItem.Invoke(itemUiContext, ItemUIContextInvokeParameters);
                 }
             }
         }
@@ -4919,8 +5051,8 @@ namespace RaidPad
                 {
                     lastIntSliderValue = Value;
                     SplitDialogAutoMove = true;
-                    int int_1 = Traverse.Create(_intSlider).Field("int_1").GetValue<int>() - 1;
-                    _intSlider.UpdateValue((_intSlider.CurrentValue() + int_1) + ((LB || RB) ? Value * 10 : Value));
+                    int minValue = Traverse.Create(_intSlider).Field("_minValue").GetValue<int>() - 1;
+                    _intSlider.UpdateValue((_intSlider.CurrentValue() + minValue) + ((LB || RB) ? Value * 10 : Value));
                 }
                 StepSlider _stepSlider = Traverse.Create(splitDialog).Field("_stepSlider").GetValue<StepSlider>();
                 if (_stepSlider != null && _stepSlider.gameObject.activeSelf)
@@ -4928,9 +5060,9 @@ namespace RaidPad
                     lastIntSliderValue = Value;
                     SplitDialogAutoMove = true;
                     //Temp
-                    int int_0 = Traverse.Create(_stepSlider).Field("int_0").GetValue<int>();
-                    int int_1 = Traverse.Create(_stepSlider).Field("int_1").GetValue<int>();
-                    _stepSlider.Show(int_0, int_1, (int)_stepSlider.CurrentValue() + ((LB || RB) ? Value * 10 : Value));
+                    int minValue = Traverse.Create(_stepSlider).Field("_minValue").GetValue<int>();
+                    int maxValue = Traverse.Create(_stepSlider).Field("_maxValue").GetValue<int>();
+                    _stepSlider.Show(minValue, maxValue, (int)_stepSlider.CurrentValue() + ((LB || RB) ? Value * 10 : Value));
                 }
             }
         }
@@ -5200,17 +5332,17 @@ namespace RaidPad
                     if (((IResult)IsInteractionAvailable.Invoke(NewContextInteractionsObject, IsInteractionAvailableInvokeParameters)).Succeed) return "Examine";
                 }
                 if (ItemUiContext == null || !onPointerEnterItemView.IsSearched) return "";
-                TraderControllerClass ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<TraderControllerClass>();
+                ItemController ItemController = Traverse.Create(onPointerEnterItemView).Field("ItemController").GetValue<ItemController>();
                 if (onPointerEnterItemView.Item != null && ExecuteInteraction != null && IsInteractionAvailable != null && !Hold)
                 {
-                    if (onPointerEnterItemView.Item is FoodDrinkItemClass)
+                    if (onPointerEnterItemView.Item is FoodDrink)
                     {
                         IsInteractionAvailableInvokeParameters[0] = EItemInfoButton.Use;
                         if (((IResult)IsInteractionAvailable.Invoke(NewContextInteractionsObject, IsInteractionAvailableInvokeParameters)).Succeed) return "Consume";
                         IsInteractionAvailableInvokeParameters[0] = EItemInfoButton.UseAll;
                         if (((IResult)IsInteractionAvailable.Invoke(NewContextInteractionsObject, IsInteractionAvailableInvokeParameters)).Succeed) return "Consume";
                     }
-                    if (onPointerEnterItemView.Item is MedsItemClass)
+                    if (onPointerEnterItemView.Item is Meds)
                     {
                         IsInteractionAvailableInvokeParameters[0] = EItemInfoButton.Use;
                         if (((IResult)IsInteractionAvailable.Invoke(NewContextInteractionsObject, IsInteractionAvailableInvokeParameters)).Succeed) return "Use";
@@ -5229,8 +5361,8 @@ namespace RaidPad
                     }
                     else
                     {
-                        bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
-                        bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("gparam_0").GetValue<bool>();
+                        bool IsBeingLoadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingLoadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
+                        bool IsBeingUnloadedMagazine = Traverse.Create(Traverse.Create(onPointerEnterItemView).Property("IsBeingUnloadedMagazine").GetValue<object>()).Field("CurrentState").GetValue<bool>();
                         if (IsBeingLoadedMagazine)
                         {
                             return "Stop Loading Mag";
@@ -5359,16 +5491,26 @@ namespace RaidPad
         }
         public static void ReloadFiles()
         {
-            string[] Files = Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/images/", "*.png");
+            string[] Files = Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/images/", "*.png");
             foreach (string File in Files)
             {
                 LoadSprite(File);
             }
-            string[] AudioFiles = Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/sounds/");
-            foreach (string File in AudioFiles)
+            // There are no sound assets at this time, I assume this is meant for future support?
+            string SoundsPath = AppDomain.CurrentDomain.BaseDirectory + "/BepInEx/plugins/RaidPad/assets/sounds/";
+            try
             {
-                LoadAudioClip(File);
+                string[] AudioFiles = Directory.GetFiles(SoundsPath);
+                foreach (string File in AudioFiles)
+                {
+                    LoadAudioClip(File);
+                }
             }
+            catch (DirectoryNotFoundException)
+            {
+                RaidPadPlugin.Log.LogWarning($"Sound asset directory not found, skipping audio load: {SoundsPath}");
+            }
+            
         }
         private async static void LoadSprite(string path)
         {
